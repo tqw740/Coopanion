@@ -62,12 +62,15 @@ import { providerModules, registerProviderModules } from 'cortico/providers/regi
 import { withWorlds, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
 import { InstanceLockedError } from 'cortico/core/instance-lock.ts';
 import { CONSOLE } from 'cortico/worlds/console/definition.ts';
+import { QQ } from 'cortico/worlds/qq/definition.ts';
 import { desktopPetDefinition, figurePacks, type DesktopPetWorld, type PetDialogHandle } from 'cortico-world-desktop-pet';
 import COO, { CHATGPT, CHATGPT_PROVIDER, signedIn, usageLimited, vendorOf } from 'cortico-provider-coo';
 import { appWebUiAsset, bundledWebUiAssets } from './bundled-panels.ts';
 import { followPetLook, refreshFigureSchemes } from './console-theme.ts';
 import { askForKey, guideDone, runGuide, type GuideDeps } from './guide.ts';
 import { NOTICE_ID, noticeDefinition, type NoticeWorld } from './notice.ts';
+import { qzoneDefinition } from './qzone.ts';
+import { ttsDefinition } from './tts.ts';
 import { coreText } from './i18n/index.ts';
 import { petToolDescriber } from './pet-status.ts';
 import { appLanguage, modelLanguage, replyLanguage } from './language.ts';
@@ -114,6 +117,17 @@ function watchTalk(bus: WakeBus): () => boolean {
     push(item, opts);
   };
   return () => { const was = heard; heard = false; return was; };
+}
+
+/** Drops QQ group events unless the bot was @-mentioned (`trigger: 'flush'`); private chats pass through. */
+export function gateQqGroupMentions(bus: WakeBus): void {
+  const push = bus.push.bind(bus);
+  bus.push = (item, opts) => {
+    const ev = item.event;
+    const conv = ev?.source === QQ.id ? (ev.meta as { conv?: { kind?: unknown } } | undefined)?.conv : undefined;
+    if (conv?.kind === 'group' && opts?.trigger !== 'flush') return;
+    push(item, opts);
+  };
 }
 
 /** The switch for anonymous usage statistics, on the 「习惯」 page and in the advanced settings. */
@@ -502,6 +516,20 @@ export async function main(): Promise<void> {
     onCreate: (world) => { notice = world; },
     label: () => coreText(language()).noticeLabel,
   });
+  const QZONE = qzoneDefinition({
+    stateFile: join(deployDir, 'qzone.json'),
+    readEndpoint: () => {
+      const root = config as unknown as Record<string, unknown> | null;
+      const wsUrl = root ? getByPath(root, 'worlds.qq.wsUrl') : undefined;
+      const token = root ? getByPath(root, 'worlds.qq.token') : undefined;
+      return {
+        wsUrl: typeof wsUrl === 'string' && wsUrl ? wsUrl : 'ws://127.0.0.1:3001',
+        token: typeof token === 'string' ? token : '',
+      };
+    },
+    language,
+  });
+  const TTS = ttsDefinition({ language, stateFile: join(deployDir, 'tts.json') });
   /** Coopanion's config group; the console reads this object, retitled in place when the app language changes. */
   const settingsGroup = companionGroup('zh');
   const base = await cormini();
@@ -509,7 +537,7 @@ export async function main(): Promise<void> {
   let coo: CoopanionPersona | null = null;
   const definitionBase: BotDefinition<CorminiConfig & UpdateConfig> = {
     ...base.definition,
-    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id],
+    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, QQ.id, QZONE.id, TTS.id],
     // Cormini's tools under the same names; the memory differs by PARTNER.md and the version history
     describe: {
       tools: base.definition.describe?.tools ?? [],
@@ -556,7 +584,7 @@ export async function main(): Promise<void> {
       };
     },
   };
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, QQ, QZONE, TTS] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {
@@ -587,6 +615,7 @@ export async function main(): Promise<void> {
   consumeBootFlags(loaded.dataDir);
 
   const bot = createBot(loaded, definition, { extensions });
+  gateQqGroupMentions(bot.core.bus);
   bus = bot.core.bus;
   core = bot.core;
   const stats = new Telemetry({

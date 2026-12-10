@@ -9,7 +9,7 @@
   "homepage": "https://github.com/Pal-AI-Lab/Coopanion",
   "type": "module",
   "main": "app/main.cjs",
-  "packageManager": "pnpm@11.28.6",
+  "packageManager": "pnpm@12.25.1",
   "engines": {
     "node": ">=22"
   },
