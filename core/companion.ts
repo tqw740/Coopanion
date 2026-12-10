@@ -54,7 +54,7 @@ import { LANGUAGES, LANGUAGE_NAMES, isLanguage, type Language } from 'cortico/co
 import { GenerationError } from 'cortico/core/generation.ts';
 import { secretReader } from 'cortico/core/secrets.ts';
 import type { Core } from 'cortico/core/core.ts';
-import type { CoreConfig, UsageRecord } from 'cortico/core/types.ts';
+import type { CoreConfig, EventEnvelope, EventStoreReader, ToolDef, UsageRecord } from 'cortico/core/types.ts';
 import { loadDeployment } from 'cortico/deploy.ts';
 import { loadExtensions, readInstalled, type ExtensionSet } from 'cortico/extensions.ts';
 import { deploymentRoot, providersRoot, repoRoot } from 'cortico/paths.ts';
@@ -62,6 +62,7 @@ import { providerModules, registerProviderModules } from 'cortico/providers/regi
 import { withWorlds, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
 import { InstanceLockedError } from 'cortico/core/instance-lock.ts';
 import { CONSOLE } from 'cortico/worlds/console/definition.ts';
+import type { QQConfigSection } from 'cortico/worlds/qq/config.ts';
 import { QQ } from 'cortico/worlds/qq/definition.ts';
 import { desktopPetDefinition, figurePacks, type DesktopPetWorld, type PetDialogHandle } from 'cortico-world-desktop-pet';
 import COO, { CHATGPT, CHATGPT_PROVIDER, signedIn, usageLimited, vendorOf } from 'cortico-provider-coo';
@@ -119,14 +120,248 @@ function watchTalk(bus: WakeBus): () => boolean {
   return () => { const was = heard; heard = false; return was; };
 }
 
-/** Drops QQ group events unless the bot was @-mentioned (`trigger: 'flush'`); private chats pass through. */
-export function gateQqGroupMentions(bus: WakeBus): void {
+const QQ_ENV_PROMPT_FILE = fileURLToPath(new URL('./qq-env-prompt.md', import.meta.url));
+const QQ_REPLAY_LIMIT = 8;
+const QQ_REPLAY_WINDOW_MS = 15 * 60_000;
+const QQ_REPLAY_MAX_IMAGES = 3;
+const QQ_REPLAY_PAGE_SIZE = 32;
+const QQ_REPLAY_TYPES = new Set([
+  'qq.message',
+  'qq.image',
+  'qq.transcript',
+  'qq.self',
+  'qq.reply.uncaptured',
+  'qq.forward',
+  'qq.recall',
+]);
+
+function sameQqGroup(ev: EventEnvelope, groupId: number): boolean {
+  const conv = (ev.meta as { conv?: { kind?: unknown; id?: unknown } } | undefined)?.conv;
+  return conv?.kind === 'group' && Number(conv.id) === groupId;
+}
+
+function recentQqGroupContext(
+  store: EventStoreReader,
+  groupId: number,
+  mention: EventEnvelope,
+  afterCursor: number,
+): EventEnvelope[] {
+  if (mention.cursor <= afterCursor + 1) return [];
+  const mentionMs = Date.parse(mention.ts);
+  const collected: EventEnvelope[] = [];
+  let toCursor = mention.cursor - 1;
+  while (collected.length < QQ_REPLAY_LIMIT && toCursor > afterCursor) {
+    const page = store.range({
+      source: QQ.id,
+      fromCursor: afterCursor + 1,
+      toCursor,
+      limit: QQ_REPLAY_PAGE_SIZE,
+    });
+    if (page.length === 0) break;
+    let stopByTime = false;
+    for (let i = page.length - 1; i >= 0 && collected.length < QQ_REPLAY_LIMIT; i--) {
+      const candidate = page[i];
+      if (!sameQqGroup(candidate, groupId) || !QQ_REPLAY_TYPES.has(candidate.type)) continue;
+      const candidateMs = Date.parse(candidate.ts);
+      if (Number.isFinite(mentionMs) && Number.isFinite(candidateMs) && mentionMs - candidateMs > QQ_REPLAY_WINDOW_MS) {
+        stopByTime = true;
+        break;
+      }
+      collected.push(candidate);
+    }
+    if (stopByTime || page.length < QQ_REPLAY_PAGE_SIZE || page[0].cursor <= afterCursor + 1) break;
+    toCursor = page[0].cursor - 1;
+  }
+  if (collected.length === 0) return [];
+  // Keep at most the latest QQ_REPLAY_MAX_IMAGES non-GIF images so mobile "image then @" works
+  // while animated stickers in background chatter do not spam the model.
+  let keptImages = 0;
+  const trimmed: EventEnvelope[] = [];
+  for (const ev of collected) {
+    if (!ev.blobs?.length) {
+      trimmed.push(ev);
+      continue;
+    }
+    const keptBlobs = [];
+    for (let i = ev.blobs.length - 1; i >= 0; i--) {
+      const blob = ev.blobs[i];
+      if (blob.mime !== 'image/gif' && keptImages < QQ_REPLAY_MAX_IMAGES) {
+        keptBlobs.unshift(blob);
+        keptImages++;
+      }
+    }
+    trimmed.push(keptBlobs.length ? { ...ev, blobs: keptBlobs } : { ...ev, blobs: undefined });
+  }
+  return trimmed.reverse();
+}
+
+/**
+ * Drops QQ group events unless the bot was @-mentioned (`trigger: 'flush'`); private chats pass through.
+ * When `store` is given, an @-mention brings along recent events (and recent non-GIF images) from that group.
+ */
+export function gateQqGroupMentions(bus: WakeBus, store?: EventStoreReader): void {
   const push = bus.push.bind(bus);
+  const lastDeliveredByGroup = new Map<number, number>();
   bus.push = (item, opts) => {
     const ev = item.event;
-    const conv = ev?.source === QQ.id ? (ev.meta as { conv?: { kind?: unknown } } | undefined)?.conv : undefined;
-    if (conv?.kind === 'group' && opts?.trigger !== 'flush') return;
+    const conv = ev?.source === QQ.id ? (ev.meta as { conv?: { kind?: unknown; id?: unknown } } | undefined)?.conv : undefined;
+    if (conv?.kind === 'group') {
+      if (opts?.trigger !== 'flush') return;
+      const groupId = Number(conv.id);
+      if (ev && store && Number.isFinite(groupId)) {
+        const afterCursor = lastDeliveredByGroup.get(groupId) ?? 0;
+        const context = recentQqGroupContext(store, groupId, ev, afterCursor);
+        for (const ctxEv of context) push({ event: ctxEv }, { trigger: 'piggyback' });
+        lastDeliveredByGroup.set(groupId, Math.max(afterCursor, ev.cursor));
+      }
+    }
     push(item, opts);
+  };
+}
+
+const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'qq_send',
+  description:
+    'Send one or more QQ messages immediately. Pass "text" for a single message, or "messages" (1-4 short strings) to send multiple short messages in a row like natural chat.',
+  tags: ['speak'],
+  barrierAfter: false,
+  parameters: {
+    type: 'object',
+    properties: {
+      to: {
+        type: 'string',
+        description:
+          'Target conversation: "group:<id>" or "private:<id>" (numeric QQ group/user id, not a name). Optional only for a single message when reply_to is given.',
+      },
+      text: { type: 'string', description: 'Single message text. Optional if messages, image, or voice is given.' },
+      messages: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional. 1-4 short text messages sent in sequence like natural QQ chatting; reply_to applies only to the first.',
+      },
+      image: {
+        type: 'string',
+        description: 'Optional. An image handle (log: or mem:) to send.',
+      },
+      voice: {
+        type: 'string',
+        description: 'Optional. Audio handle (log: or mem:) to send as a QQ voice bar (must be sent alone without text, messages, image, or reply_to).',
+      },
+      reply_to: {
+        type: 'string',
+        description: 'Optional. The QQ message id (#<id>) to quote-reply on the first message.',
+      },
+    },
+    required: [],
+  },
+};
+
+/** Replaces qq_draft + qq_confirm with a single-step qq_send tool that supports multi-message bursts. */
+export function wrapQqTools(tools: ToolDef[], pauseMs = 350): ToolDef[] {
+  const draft = tools.find((t) => t.name === 'qq_draft');
+  const confirm = tools.find((t) => t.name === 'qq_confirm');
+  if (!draft || !confirm) return tools;
+
+  const sendTool: ToolDef = {
+    ...QQ_SEND_DECL,
+    handler: async (args, ctx) => {
+      const to = typeof args.to === 'string' && args.to.trim() ? args.to.trim() : undefined;
+      const image = typeof args.image === 'string' && args.image.trim() ? args.image.trim() : undefined;
+      const voice = typeof args.voice === 'string' && args.voice.trim() ? args.voice.trim() : undefined;
+      const replyTo = args.reply_to;
+      const rawMessages = Array.isArray(args.messages)
+        ? args.messages.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+        : [];
+      const singleText = typeof args.text === 'string' && args.text.trim() ? args.text : '';
+      const texts = rawMessages.length > 0 ? rawMessages : (singleText ? [singleText] : []);
+
+      if (voice) {
+        if (rawMessages.length > 0) return '[bad input] a voice bar is a message of its own; leave messages out';
+        const staged = await draft.handler(args, ctx);
+        if (typeof staged !== 'string' || !staged.startsWith('[draft staged')) return staged;
+        return confirm.handler({ decision: 'send' }, ctx);
+      }
+
+      if (texts.length === 0 && !image) {
+        return '[bad input] provide at least one of text, messages, image or voice';
+      }
+      if (texts.length > 1 && !to) {
+        return '[bad input] provide "to" when sending multiple messages';
+      }
+
+      const stepCount = Math.max(1, texts.length);
+      const receipts: string[] = [];
+      for (let i = 0; i < stepCount; i++) {
+        if (i > 0 && pauseMs > 0) await sleep(pauseMs);
+        const payload: Record<string, unknown> = {};
+        if (to) payload.to = to;
+        if (texts[i] !== undefined) payload.text = texts[i];
+        if (i === 0) {
+          if (image) payload.image = image;
+          if (replyTo !== undefined && replyTo !== null && String(replyTo) !== '') payload.reply_to = replyTo;
+        }
+        const staged = await draft.handler(payload, ctx);
+        if (typeof staged !== 'string' || !staged.startsWith('[draft staged')) {
+          return receipts.length ? [...receipts, staged].join('\n') : staged;
+        }
+        const sent = await confirm.handler({ decision: 'send' }, ctx);
+        if (typeof sent !== 'string' || !sent.startsWith('[sent')) {
+          await confirm.handler({ decision: 'cancel' }, ctx).catch(() => {});
+          return receipts.length ? [...receipts, sent].join('\n') : sent;
+        }
+        receipts.push(sent);
+      }
+      return receipts.join('\n');
+    },
+  };
+
+  const out: ToolDef[] = [];
+  for (const t of tools) {
+    if (t.name === 'qq_draft') out.push(sendTool);
+    else if (t.name !== 'qq_confirm') out.push(t);
+  }
+  return out;
+}
+
+/** Wraps Cortico's QQ World to disable passive VLM on un-@'d images, use one-step qq_send, and apply Coopanion's group firewall prompt. */
+function coopanionQqWorld(): WorldDefinition<QQConfigSection> {
+  const describe = QQ.describe ? {
+    ...QQ.describe,
+    tools: [
+      {
+        name: QQ_SEND_DECL.name,
+        description: QQ_SEND_DECL.description,
+        parameters: QQ_SEND_DECL.parameters,
+        tags: QQ_SEND_DECL.tags,
+        summary: {
+          zh: '直接发送一条或多条 QQ 消息（文字、短句连发、图片、语音或引用回复）。',
+          en: 'Sends one or more QQ messages immediately (text, burst short messages, image, voice or quote reply).',
+        },
+      },
+      ...QQ.describe.tools.filter((t) => t.name !== 'qq_draft' && t.name !== 'qq_confirm'),
+    ],
+  } : undefined;
+  return {
+    ...QQ,
+    ...(describe ? { describe } : {}),
+    create: (ctx) => {
+      const mod = QQ.create({ ...ctx, cfg: { ...ctx.cfg, vision: { ...ctx.cfg.vision, enabled: false } } });
+      const baseTools = mod.tools?.bind(mod);
+      if (baseTools) mod.tools = () => wrapQqTools(baseTools());
+      const baseWebUi = mod.webUi?.bind(mod);
+      if (baseWebUi) {
+        mod.webUi = (language) => {
+          const ui = baseWebUi(language);
+          return {
+            ...ui,
+            promptDocs: ui.promptDocs?.map((doc) => (
+              doc.role === 'envPrompt' ? { ...doc, path: QQ_ENV_PROMPT_FILE } : doc
+            )),
+          };
+        };
+      }
+      return mod;
+    },
   };
 }
 
@@ -584,7 +819,7 @@ export async function main(): Promise<void> {
       };
     },
   };
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, QQ, QZONE, TTS] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, coopanionQqWorld(), QZONE, TTS] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {
@@ -615,7 +850,7 @@ export async function main(): Promise<void> {
   consumeBootFlags(loaded.dataDir);
 
   const bot = createBot(loaded, definition, { extensions });
-  gateQqGroupMentions(bot.core.bus);
+  gateQqGroupMentions(bot.core.bus, bot.core.store);
   bus = bot.core.bus;
   core = bot.core;
   const stats = new Telemetry({
