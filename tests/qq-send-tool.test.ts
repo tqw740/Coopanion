@@ -102,4 +102,36 @@ describe('wrapQqTools', () => {
     expect(failed).toContain('[send failed]');
     expect(fake.hasPending()).toBe(false);
   });
+
+  it('pauses before the first message and before each subsequent burst message', async () => {
+    const fake = fakeQqTools();
+    let pauseCalls = 0;
+    const send = wrapQqTools(fake.tools, () => {
+      pauseCalls++;
+      return 1;
+    })[0];
+
+    await send.handler({ to: 'group:100', messages: ['一句', '两句', '三句'] }, ctx);
+    expect(pauseCalls).toBe(3);
+
+    await send.handler({ to: 'group:100', text: '单句' }, ctx);
+    expect(pauseCalls).toBe(4);
+  });
+
+  it('forwards "at" only on the first burst message and rejects "at" with voice', async () => {
+    const fake = fakeQqTools();
+    const send = wrapQqTools(fake.tools, 0)[0];
+    await send.handler({
+      to: 'group:100',
+      at: ['1001'],
+      messages: ['看下这个', '刚发的'],
+    }, ctx);
+    expect(fake.sent).toEqual([
+      { to: 'group:100', text: '看下这个', at: ['1001'] },
+      { to: 'group:100', text: '刚发的' },
+    ]);
+
+    const voiceWithAt = await send.handler({ to: 'group:100', voice: 'mem:v.wav', at: ['1001'] }, ctx);
+    expect(voiceWithAt).toContain('[bad input]');
+  });
 });

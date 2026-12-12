@@ -222,7 +222,7 @@ export function gateQqGroupMentions(bus: WakeBus, store?: EventStoreReader): voi
 const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
   name: 'qq_send',
   description:
-    'Send one or more QQ messages immediately. Pass "text" for a single message, or "messages" (1-4 short strings) to send multiple short messages in a row like natural chat.',
+    'Send a QQ message immediately. Prefer "text" for a single short message; use "messages" (at most 2 short strings) only when a quick second follow-up line is genuinely needed.',
   tags: ['speak'],
   barrierAfter: false,
   parameters: {
@@ -233,11 +233,23 @@ const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
         description:
           'Target conversation: "group:<id>" or "private:<id>" (numeric QQ group/user id, not a name). Optional only for a single message when reply_to is given.',
       },
-      text: { type: 'string', description: 'Single message text. Optional if messages, image, or voice is given.' },
+      text: {
+        type: 'string',
+        description:
+          'Single message text. Optional if messages, image, voice, or at is given. '
+          + 'Use [表情:名称] (e.g. [表情:呲牙]) for native QQ emojis and <at qq="123456"/> for inline @-mentions.',
+      },
       messages: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Optional. 1-4 short text messages sent in sequence like natural QQ chatting; reply_to applies only to the first.',
+        description: 'Optional. 1-2 short text messages sent in sequence when splitting a quick follow-up; reply_to and at apply only to the first.',
+      },
+      at: {
+        type: 'array',
+        items: { type: 'string' },
+        description:
+          'Optional. QQ user IDs (or "all" for @全体成员) to @-mention at the start of the first group message. '
+          + 'Use numeric QQ IDs shown in "Name(123456)", never nicknames.',
       },
       image: {
         type: 'string',
@@ -256,11 +268,23 @@ const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
   },
 };
 
+const QQ_SEND_DELAY_MIN_MS = 3000;
+const QQ_SEND_DELAY_MAX_MS = 5000;
+
+function randomQqSendDelayMs(): number {
+  return QQ_SEND_DELAY_MIN_MS + Math.floor(Math.random() * (QQ_SEND_DELAY_MAX_MS - QQ_SEND_DELAY_MIN_MS + 1));
+}
+
 /** Replaces qq_draft + qq_confirm with a single-step qq_send tool that supports multi-message bursts. */
-export function wrapQqTools(tools: ToolDef[], pauseMs = 350): ToolDef[] {
+export function wrapQqTools(
+  tools: ToolDef[],
+  pauseMs: number | (() => number) = randomQqSendDelayMs,
+): ToolDef[] {
   const draft = tools.find((t) => t.name === 'qq_draft');
   const confirm = tools.find((t) => t.name === 'qq_confirm');
   if (!draft || !confirm) return tools;
+
+  const nextPause = () => (typeof pauseMs === 'function' ? pauseMs() : pauseMs);
 
   const sendTool: ToolDef = {
     ...QQ_SEND_DECL,
@@ -269,6 +293,8 @@ export function wrapQqTools(tools: ToolDef[], pauseMs = 350): ToolDef[] {
       const image = typeof args.image === 'string' && args.image.trim() ? args.image.trim() : undefined;
       const voice = typeof args.voice === 'string' && args.voice.trim() ? args.voice.trim() : undefined;
       const replyTo = args.reply_to;
+      const at = args.at;
+      const hasAt = Array.isArray(at) ? at.length > 0 : typeof at === 'string' && at.trim().length > 0;
       const rawMessages = Array.isArray(args.messages)
         ? args.messages.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
         : [];
@@ -276,14 +302,16 @@ export function wrapQqTools(tools: ToolDef[], pauseMs = 350): ToolDef[] {
       const texts = rawMessages.length > 0 ? rawMessages : (singleText ? [singleText] : []);
 
       if (voice) {
-        if (rawMessages.length > 0) return '[bad input] a voice bar is a message of its own; leave messages out';
+        if (rawMessages.length > 0 || hasAt) return '[bad input] a voice bar is a message of its own; leave messages and at out';
+        const delay = nextPause();
+        if (delay > 0) await sleep(delay);
         const staged = await draft.handler(args, ctx);
         if (typeof staged !== 'string' || !staged.startsWith('[draft staged')) return staged;
         return confirm.handler({ decision: 'send' }, ctx);
       }
 
-      if (texts.length === 0 && !image) {
-        return '[bad input] provide at least one of text, messages, image or voice';
+      if (texts.length === 0 && !image && !hasAt) {
+        return '[bad input] provide at least one of text, messages, image, voice or at';
       }
       if (texts.length > 1 && !to) {
         return '[bad input] provide "to" when sending multiple messages';
@@ -292,12 +320,14 @@ export function wrapQqTools(tools: ToolDef[], pauseMs = 350): ToolDef[] {
       const stepCount = Math.max(1, texts.length);
       const receipts: string[] = [];
       for (let i = 0; i < stepCount; i++) {
-        if (i > 0 && pauseMs > 0) await sleep(pauseMs);
+        const delay = nextPause();
+        if (delay > 0) await sleep(delay);
         const payload: Record<string, unknown> = {};
         if (to) payload.to = to;
         if (texts[i] !== undefined) payload.text = texts[i];
         if (i === 0) {
           if (image) payload.image = image;
+          if (at !== undefined) payload.at = at;
           if (replyTo !== undefined && replyTo !== null && String(replyTo) !== '') payload.reply_to = replyTo;
         }
         const staged = await draft.handler(payload, ctx);
@@ -334,8 +364,8 @@ function coopanionQqWorld(): WorldDefinition<QQConfigSection> {
         parameters: QQ_SEND_DECL.parameters,
         tags: QQ_SEND_DECL.tags,
         summary: {
-          zh: '直接发送一条或多条 QQ 消息（文字、短句连发、图片、语音或引用回复）。',
-          en: 'Sends one or more QQ messages immediately (text, burst short messages, image, voice or quote reply).',
+          zh: '直接发送一条或多条 QQ 消息（文字、短句连发、@成员、表情、图片/表情包、语音或引用回复）。',
+          en: 'Sends one or more QQ messages immediately (text, burst short messages, @mentions, emojis, image/stickers, voice or quote reply).',
         },
       },
       ...QQ.describe.tools.filter((t) => t.name !== 'qq_draft' && t.name !== 'qq_confirm'),
