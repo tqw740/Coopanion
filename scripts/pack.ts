@@ -180,7 +180,23 @@ const WIN_ARM64 = process.platform === 'win32' && ARCH === 'arm64'
  * decodes. Only the installer's package is a 7z; the portable zip is not affected.
  */
 if (WIN_ARM64.length) process.env.ELECTRON_BUILDER_7Z_FILTER = 'BCJ';
-run(join(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'electron-builder.cmd' : 'electron-builder'), [target, ...PORTABLE ? ['zip'] : [], `--${ARCH}`, ...STEAM ? ['--dir'] : [], '--publish', 'never', '--projectDir', OUT, '--config', join(ROOT, 'electron-builder.yml'), ...WIN_ARM64, ...process.argv.slice(2)], ROOT);
+const eb = spawnSync(
+  process.execPath,
+  [
+    join(ROOT, 'node_modules', 'electron-builder', 'cli.js'),
+    target,
+    ...PORTABLE ? ['zip'] : [],
+    `--${ARCH}`,
+    ...STEAM ? ['--dir'] : [],
+    '--publish', 'never',
+    '--projectDir', OUT,
+    '--config', join(ROOT, 'electron-builder.yml'),
+    ...WIN_ARM64,
+    ...process.argv.slice(2),
+  ],
+  { cwd: ROOT, stdio: 'inherit' },
+);
+if (eb.status !== 0) process.exit(eb.status ?? 1);
 
 /** The native packages the Core loads, for the target platform and architecture: esbuild (tsx), koffi (computer use), sherpa-onnx (speech). */
 const NATIVE = [`@esbuild/${process.platform}-${ARCH}`, `@koromix/koffi-${process.platform}-${ARCH}`, `sherpa-onnx-${process.platform === 'win32' ? 'win' : process.platform}-${ARCH}`];
